@@ -39,7 +39,7 @@ async def process_pr_review(owner: str, repo: str, pr_number: int, head_sha: str
             return
 
         added_lines_map = parse_diff_added_lines(raw_diff)
-        parsed_files = [{"filename": path, "patch": raw_diff} for path in changed_files]
+        parsed_files = [{"file_path": path, "patch": raw_diff} for path in changed_files]
 
         print(f"[2/4] Running AST blast-radius analysis on {len(changed_files)} file(s)...", flush=True)
         blast_radius_report = await analyze_blast_radius(
@@ -85,7 +85,7 @@ async def process_commit_review(owner: str, repo: str, commit_sha: str) -> None:
             return
 
         added_lines_map = parse_diff_added_lines(raw_diff)
-        parsed_files = [{"filename": path, "patch": raw_diff} for path in changed_files]
+        parsed_files = [{"file_path": path, "patch": raw_diff} for path in changed_files]
 
         print(f"[2/4] Running AST blast-radius analysis on {len(changed_files)} file(s)...", flush=True)
         blast_radius_report = await analyze_blast_radius(
