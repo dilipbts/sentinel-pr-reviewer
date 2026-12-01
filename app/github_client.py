@@ -11,13 +11,6 @@ def _github_headers(accept: str = "application/vnd.github+json") -> dict[str, st
     }
 
 
-def _resolve_repo_path(owner_or_full: str, repo_or_next: str | None = None) -> tuple[str, str | None]:
-    """Support both 'owner/repo' as a single string and separate (owner, repo) arguments."""
-    if "/" in owner_or_full:
-        return owner_or_full, repo_or_next
-    return f"{owner_or_full}/{repo_or_next}", None
-
-
 def parse_diff_added_lines(raw_diff: str) -> dict[str, set[int]]:
     """Map each modified file path to the exact set of right-side line numbers added in the diff."""
     added_lines: dict[str, set[int]] = {}
@@ -165,7 +158,7 @@ async def post_pr_review(
     url = f"https://api.github.com/repos/{owner}/{repo}/pulls/{pr_number}/reviews"
     valid_comments = []
 
-    for c in review.comments:
+    for c in getattr(review, "comments", []):
         file_lines = added_lines_map.get(c.path, set())
         if not file_lines:
             continue
@@ -179,9 +172,10 @@ async def post_pr_review(
             }
         )
 
+    summary_text = getattr(review, "summary", str(review))
     payload = {
         "commit_id": commit_sha,
-        "body": f"### SentinelPR Automated Review\n\n{review.summary}",
+        "body": f"### SentinelPR Automated Review\n\n{summary_text}",
         "event": "COMMENT",
         "comments": valid_comments,
     }
@@ -195,8 +189,9 @@ async def post_pr_review(
 async def post_commit_comment(owner: str, repo: str, commit_sha: str, review) -> None:
     """Post SentinelPR's summary and line findings directly onto a pushed commit."""
     url = f"https://api.github.com/repos/{owner}/{repo}/commits/{commit_sha}/comments"
-    lines = [f"### SentinelPR Automated Commit Review\n\n{review.summary}\n"]
-    for c in review.comments:
+    summary_text = getattr(review, "summary", str(review))
+    lines = [f"### SentinelPR Automated Commit Review\n\n{summary_text}\n"]
+    for c in getattr(review, "comments", []):
         lines.append(f"- **`{c.path}` (Line {c.line}):** {c.body}")
 
     async with httpx.AsyncClient(timeout=20.0) as client:

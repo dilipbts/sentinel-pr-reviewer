@@ -1,5 +1,6 @@
 ﻿import hashlib
 import hmac
+import inspect
 import traceback
 from fastapi import BackgroundTasks, FastAPI, Header, HTTPException, Request
 
@@ -27,6 +28,57 @@ def verify_github_signature(payload_body: bytes, signature_header: str | None) -
     return hmac.compare_digest(expected_signature, signature_header)
 
 
+async def _invoke_reviewer(
+    raw_diff: str,
+    blast_radius_report: dict | str,
+    parsed_files: list[dict],
+    added_lines_map: dict[str, set[int]],
+    repo_full_name: str,
+    pr_number: int = 0,
+):
+    """Adapt arguments dynamically to match generate_pr_review's signature in app/reviewer.py."""
+    sig = inspect.signature(generate_pr_review)
+    param_names = list(sig.parameters.keys())
+
+    candidates = {
+        "raw_diff": raw_diff,
+        "diff": raw_diff,
+        "diff_text": raw_diff,
+        "pr_diff": raw_diff,
+        "code_diff": raw_diff,
+        "blast_radius_report": blast_radius_report,
+        "blast_radius": blast_radius_report,
+        "ast_report": blast_radius_report,
+        "ast_analysis": blast_radius_report,
+        "parsed_files": parsed_files,
+        "files": parsed_files,
+        "changed_files": parsed_files,
+        "added_lines_map": added_lines_map,
+        "added_lines": added_lines_map,
+        "repo_full_name": repo_full_name,
+        "pr_number": pr_number,
+    }
+
+    kwargs = {name: candidates[name] for name in param_names if name in candidates}
+    if len(kwargs) == len(param_names):
+        result = generate_pr_review(**kwargs)
+    else:
+        # Positional fallback for custom parameter names: (diff/files, blast_radius)
+        pos_args = []
+        for idx, name in enumerate(param_names):
+            if name in candidates:
+                pos_args.append(candidates[name])
+            elif idx == 0:
+                pos_args.append(parsed_files if "file" in name else raw_diff)
+            elif idx == 1:
+                pos_args.append(blast_radius_report)
+        result = generate_pr_review(*pos_args)
+
+    if inspect.isawaitable(result):
+        return await result
+    return result
+
+
 async def process_pr_review(owner: str, repo: str, pr_number: int, head_sha: str) -> None:
     """Background pipeline for Pull Requests: diff -> Tree-sitter AST -> Gemini -> PR review."""
     repo_full_name = f"{owner}/{repo}"
@@ -39,7 +91,15 @@ async def process_pr_review(owner: str, repo: str, pr_number: int, head_sha: str
             return
 
         added_lines_map = parse_diff_added_lines(raw_diff)
-        parsed_files = [{"file_path": path, "patch": raw_diff} for path in changed_files]
+        parsed_files = [
+            {
+                "file_path": path,
+                "filename": path,
+                "patch": raw_diff,
+                "added_lines": sorted(added_lines_map.get(path, set())),
+            }
+            for path in changed_files
+        ]
 
         print(f"[2/4] Running AST blast-radius analysis on {len(changed_files)} file(s)...", flush=True)
         blast_radius_report = await analyze_blast_radius(
@@ -49,13 +109,17 @@ async def process_pr_review(owner: str, repo: str, pr_number: int, head_sha: str
         )
 
         print("[3/4] Calling Gemini API for code review...", flush=True)
-        review_result = await generate_pr_review(
+        review_result = await _invoke_reviewer(
             raw_diff=raw_diff,
             blast_radius_report=blast_radius_report,
+            parsed_files=parsed_files,
             added_lines_map=added_lines_map,
+            repo_full_name=repo_full_name,
+            pr_number=pr_number,
         )
 
-        print(f"[4/4] Posting {len(review_result.comments)} inline comment(s) to PR #{pr_number}...", flush=True)
+        comments_count = len(getattr(review_result, "comments", []))
+        print(f"[4/4] Posting {comments_count} inline comment(s) to PR #{pr_number}...", flush=True)
         await post_pr_review(
             owner=owner,
             repo=repo,
@@ -65,7 +129,7 @@ async def process_pr_review(owner: str, repo: str, pr_number: int, head_sha: str
             added_lines_map=added_lines_map,
         )
         print(
-            f"[REVIEW POSTED] Posted {len(review_result.comments)} inline comment(s) to PR #{pr_number}!",
+            f"[REVIEW POSTED] Posted {comments_count} inline comment(s) to PR #{pr_number}!",
             flush=True,
         )
     except Exception as exc:
@@ -85,7 +149,15 @@ async def process_commit_review(owner: str, repo: str, commit_sha: str) -> None:
             return
 
         added_lines_map = parse_diff_added_lines(raw_diff)
-        parsed_files = [{"file_path": path, "patch": raw_diff} for path in changed_files]
+        parsed_files = [
+            {
+                "file_path": path,
+                "filename": path,
+                "patch": raw_diff,
+                "added_lines": sorted(added_lines_map.get(path, set())),
+            }
+            for path in changed_files
+        ]
 
         print(f"[2/4] Running AST blast-radius analysis on {len(changed_files)} file(s)...", flush=True)
         blast_radius_report = await analyze_blast_radius(
@@ -95,13 +167,17 @@ async def process_commit_review(owner: str, repo: str, commit_sha: str) -> None:
         )
 
         print("[3/4] Calling Gemini API for code review...", flush=True)
-        review_result = await generate_pr_review(
+        review_result = await _invoke_reviewer(
             raw_diff=raw_diff,
             blast_radius_report=blast_radius_report,
+            parsed_files=parsed_files,
             added_lines_map=added_lines_map,
+            repo_full_name=repo_full_name,
+            pr_number=0,
         )
 
-        print(f"[4/4] Posting {len(review_result.comments)} finding(s) to commit {commit_sha[:7]}...", flush=True)
+        comments_count = len(getattr(review_result, "comments", []))
+        print(f"[4/4] Posting {comments_count} finding(s) to commit {commit_sha[:7]}...", flush=True)
         await post_commit_comment(owner, repo, commit_sha, review_result)
         print(f"[COMMIT REVIEW POSTED] Posted review to commit {commit_sha[:7]}!", flush=True)
     except Exception as exc:
