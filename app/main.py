@@ -8,7 +8,6 @@ from app.config import settings
 from app.github_client import (
     fetch_commit_diff_and_files,
     fetch_pr_diff_and_files,
-    fetch_repo_python_files,
     parse_diff_added_lines,
     post_commit_comment,
     post_pr_review,
@@ -29,8 +28,9 @@ def verify_github_signature(payload_body: bytes, signature_header: str | None) -
 
 
 async def process_pr_review(owner: str, repo: str, pr_number: int, head_sha: str) -> None:
-    """Background pipeline for Pull Requests: diff -> AST blast radius -> Gemini -> PR review."""
-    print(f"[TASK STARTED] Processing {owner}/{repo} PR #{pr_number}...", flush=True)
+    """Background pipeline for Pull Requests: diff -> Tree-sitter AST -> Gemini -> PR review."""
+    repo_full_name = f"{owner}/{repo}"
+    print(f"[TASK STARTED] Processing {repo_full_name} PR #{pr_number}...", flush=True)
     try:
         print("[1/4] Fetching PR diff from GitHub...", flush=True)
         raw_diff, changed_files = await fetch_pr_diff_and_files(owner, repo, pr_number)
@@ -39,10 +39,14 @@ async def process_pr_review(owner: str, repo: str, pr_number: int, head_sha: str
             return
 
         added_lines_map = parse_diff_added_lines(raw_diff)
+        parsed_files = [{"filename": path, "patch": raw_diff} for path in changed_files]
 
         print(f"[2/4] Running AST blast-radius analysis on {len(changed_files)} file(s)...", flush=True)
-        repo_py_files = await fetch_repo_python_files(owner, repo, head_sha)
-        blast_radius_report = analyze_blast_radius(changed_files, repo_py_files)
+        blast_radius_report = await analyze_blast_radius(
+            repo_full_name=repo_full_name,
+            head_sha=head_sha,
+            parsed_files=parsed_files,
+        )
 
         print("[3/4] Calling Gemini API for code review...", flush=True)
         review_result = await generate_pr_review(
@@ -65,13 +69,14 @@ async def process_pr_review(owner: str, repo: str, pr_number: int, head_sha: str
             flush=True,
         )
     except Exception as exc:
-        print(f"[TASK ERROR] Failed processing {owner}/{repo} PR #{pr_number}: {exc}", flush=True)
+        print(f"[TASK ERROR] Failed processing {repo_full_name} PR #{pr_number}: {exc}", flush=True)
         traceback.print_exc()
 
 
 async def process_commit_review(owner: str, repo: str, commit_sha: str) -> None:
-    """Background pipeline for direct pushes to main: diff -> AST blast radius -> Gemini -> commit comment."""
-    print(f"[TASK STARTED] Processing direct push {owner}/{repo} @ {commit_sha[:7]}...", flush=True)
+    """Background pipeline for direct pushes to main: diff -> Tree-sitter AST -> Gemini -> commit comment."""
+    repo_full_name = f"{owner}/{repo}"
+    print(f"[TASK STARTED] Processing direct push {repo_full_name} @ {commit_sha[:7]}...", flush=True)
     try:
         print("[1/4] Fetching commit diff from GitHub...", flush=True)
         raw_diff, changed_files = await fetch_commit_diff_and_files(owner, repo, commit_sha)
@@ -80,10 +85,14 @@ async def process_commit_review(owner: str, repo: str, commit_sha: str) -> None:
             return
 
         added_lines_map = parse_diff_added_lines(raw_diff)
+        parsed_files = [{"filename": path, "patch": raw_diff} for path in changed_files]
 
         print(f"[2/4] Running AST blast-radius analysis on {len(changed_files)} file(s)...", flush=True)
-        repo_py_files = await fetch_repo_python_files(owner, repo, commit_sha)
-        blast_radius_report = analyze_blast_radius(changed_files, repo_py_files)
+        blast_radius_report = await analyze_blast_radius(
+            repo_full_name=repo_full_name,
+            head_sha=commit_sha,
+            parsed_files=parsed_files,
+        )
 
         print("[3/4] Calling Gemini API for code review...", flush=True)
         review_result = await generate_pr_review(
