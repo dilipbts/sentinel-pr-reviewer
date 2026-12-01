@@ -1,113 +1,183 @@
+import re
 import httpx
-from unidiff import PatchSet
 from app.config import settings
 
-IGNORED_EXTENSIONS = (".lock", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".min.js", ".pdf")
-IGNORED_FILENAMES = ("package-lock.json", "yarn.lock", "poetry.lock", "uv.lock")
 
-
-async def fetch_pr_diff(repo_full_name: str, pr_number: int) -> str:
-    url = f"https://api.github.com/repos/{repo_full_name}/pulls/{pr_number}"
-    headers = {
-        "Authorization": f"Bearer {settings.github_token}",
-        "Accept": "application/vnd.github.v3.diff",
+def _github_headers(accept: str = "application/vnd.github+json") -> dict[str, str]:
+    return {
+        "Authorization": f"Bearer {settings.github_token.strip()}",
+        "Accept": accept,
         "X-GitHub-Api-Version": "2022-11-28",
     }
+
+
+def parse_diff_added_lines(raw_diff: str) -> dict[str, set[int]]:
+    """Map each modified file path to the exact set of right-side line numbers added in the diff."""
+    added_lines: dict[str, set[int]] = {}
+    current_file: str | None = None
+    right_line = 0
+
+    for line in raw_diff.splitlines():
+        if line.startswith("+++ b/"):
+            current_file = line[6:].strip()
+            added_lines.setdefault(current_file, set())
+        elif line.startswith("@@ ") and current_file:
+            match = re.search(r"\+(\d+)", line)
+            if match:
+                right_line = int(match.group(1))
+        elif current_file and not line.startswith("--- "):
+            if line.startswith("+"):
+                added_lines[current_file].add(right_line)
+                right_line += 1
+            elif line.startswith("-"):
+                continue
+            else:
+                right_line += 1
+
+    return added_lines
+
+
+async def fetch_repo_tree(owner: str, repo: str, ref: str) -> list[dict]:
+    """Fetch recursive git tree entries for a repository at a given ref/SHA."""
+    tree_url = f"https://api.github.com/repos/{owner}/{repo}/git/trees/{ref}?recursive=1"
+    async with httpx.AsyncClient(timeout=25.0) as client:
+        resp = await client.get(tree_url, headers=_github_headers())
+        if resp.status_code != 200:
+            print(f"[GITHUB ERROR] Repo tree {resp.status_code}: {resp.text}", flush=True)
+            return []
+        return resp.json().get("tree", [])
+
+
+async def fetch_file_content(owner: str, repo: str, path: str, ref: str) -> str:
+    """Fetch raw file content from GitHub at a given ref/SHA."""
+    raw_url = f"https://api.github.com/repos/{owner}/{repo}/contents/{path}?ref={ref}"
     async with httpx.AsyncClient(timeout=20.0) as client:
-        response = await client.get(url, headers=headers)
-        response.raise_for_status()
-        return response.text
+        resp = await client.get(raw_url, headers=_github_headers("application/vnd.github.raw+json"))
+        if resp.status_code != 200:
+            print(f"[GITHUB ERROR] File content ({path}) {resp.status_code}: {resp.text}", flush=True)
+            return ""
+        return resp.text
 
 
-def parse_diff(raw_diff: str) -> list[dict]:
-    patch_set = PatchSet(raw_diff)
-    parsed_files = []
+async def fetch_pr_diff_and_files(owner: str, repo: str, pr_number: int) -> tuple[str, list[str]]:
+    """Fetch unified diff and changed Python filenames for a Pull Request."""
+    pr_url = f"https://api.github.com/repos/{owner}/{repo}/pulls/{pr_number}"
+    files_url = f"{pr_url}/files?per_page=100"
 
-    for patched_file in patch_set:
-        if patched_file.is_removed_file or patched_file.is_binary_file:
-            continue
-
-        file_path = patched_file.path
-        if file_path.endswith(IGNORED_EXTENSIONS) or file_path.split("/")[-1] in IGNORED_FILENAMES:
-            continue
-
-        hunks_data = []
-        for hunk in patched_file:
-            lines_with_numbers = []
-            for line in hunk:
-                line_num = line.target_line_no if line.target_line_no is not None else "-"
-                prefix = "+" if line.is_added else ("-" if line.is_removed else " ")
-                lines_with_numbers.append(f"{line_num:>4} | {prefix}{line.value.rstrip()}")
-
-            hunks_data.append("\n".join(lines_with_numbers))
-
-        if hunks_data:
-            parsed_files.append({
-                "file_path": file_path,
-                "diff_with_lines": "\n...\n".join(hunks_data),
-            })
-
-    return parsed_files
-
-
-async def fetch_repo_tree(repo_full_name: str, head_sha: str) -> list[str]:
-    url = f"https://api.github.com/repos/{repo_full_name}/git/trees/{head_sha}?recursive=1"
-    headers = {
-        "Authorization": f"Bearer {settings.github_token}",
-        "Accept": "application/vnd.github+json",
-        "X-GitHub-Api-Version": "2022-11-28",
-    }
     async with httpx.AsyncClient(timeout=20.0) as client:
-        response = await client.get(url, headers=headers)
-        response.raise_for_status()
-        tree = response.json().get("tree", [])
-        return [
-            item["path"]
-            for item in tree
-            if item["type"] == "blob" and item["path"].endswith(".py")
+        files_resp = await client.get(files_url, headers=_github_headers())
+        if files_resp.status_code != 200:
+            print(f"[GITHUB ERROR] PR files {files_resp.status_code}: {files_resp.text}", flush=True)
+            return "", []
+
+        changed_files = [
+            f["filename"]
+            for f in files_resp.json()
+            if f["filename"].endswith(".py") and f.get("status") != "removed"
         ]
+        if not changed_files:
+            return "", []
+
+        diff_resp = await client.get(pr_url, headers=_github_headers("application/vnd.github.v3.diff"))
+        if diff_resp.status_code != 200:
+            print(f"[GITHUB ERROR] PR diff {diff_resp.status_code}: {diff_resp.text}", flush=True)
+            return "", changed_files
+
+        return diff_resp.text, changed_files
 
 
-async def fetch_file_content(repo_full_name: str, file_path: str, ref: str) -> str:
-    url = f"https://api.github.com/repos/{repo_full_name}/contents/{file_path}?ref={ref}"
-    headers = {
-        "Authorization": f"Bearer {settings.github_token}",
-        "Accept": "application/vnd.github.raw+json",
-        "X-GitHub-Api-Version": "2022-11-28",
-    }
+async def fetch_commit_diff_and_files(owner: str, repo: str, commit_sha: str) -> tuple[str, list[str]]:
+    """Fetch unified diff and changed Python filenames for a direct commit push."""
+    url = f"https://api.github.com/repos/{owner}/{repo}/commits/{commit_sha}"
+
     async with httpx.AsyncClient(timeout=20.0) as client:
-        response = await client.get(url, headers=headers)
-        response.raise_for_status()
-        return response.text
+        meta_resp = await client.get(url, headers=_github_headers())
+        if meta_resp.status_code != 200:
+            print(f"[GITHUB ERROR] Commit fetch {meta_resp.status_code}: {meta_resp.text}", flush=True)
+            return "", []
+
+        changed_files = [
+            f["filename"]
+            for f in meta_resp.json().get("files", [])
+            if f["filename"].endswith(".py") and f.get("status") != "removed"
+        ]
+        if not changed_files:
+            return "", []
+
+        diff_resp = await client.get(url, headers=_github_headers("application/vnd.github.v3.diff"))
+        if diff_resp.status_code != 200:
+            print(f"[GITHUB ERROR] Commit diff {diff_resp.status_code}: {diff_resp.text}", flush=True)
+            return "", changed_files
+
+        return diff_resp.text, changed_files
+
+
+async def fetch_repo_python_files(owner: str, repo: str, ref: str, max_files: int = 30) -> dict[str, str]:
+    """Fetch repository Python source files at a commit SHA for cross-file AST blast-radius analysis."""
+    tree = await fetch_repo_tree(owner, repo, ref)
+    py_contents: dict[str, str] = {}
+
+    py_paths = [
+        item["path"]
+        for item in tree
+        if item.get("type") == "blob" and item.get("path", "").endswith(".py")
+    ][:max_files]
+
+    for path in py_paths:
+        content = await fetch_file_content(owner, repo, path, ref)
+        if content:
+            py_contents[path] = content
+
+    return py_contents
 
 
 async def post_pr_review(
-    repo_full_name: str,
+    owner: str,
+    repo: str,
     pr_number: int,
-    head_sha: str,
-    summary_body: str,
-    inline_comments: list[dict],
+    commit_sha: str,
+    review,
+    added_lines_map: dict[str, set[int]],
 ) -> None:
-    url = f"https://api.github.com/repos/{repo_full_name}/pulls/{pr_number}/reviews"
-    headers = {
-        "Authorization": f"Bearer {settings.github_token}",
-        "Accept": "application/vnd.github+json",
-        "X-GitHub-Api-Version": "2022-11-28",
-    }
-    payload = {
-        "commit_id": head_sha,
-        "body": summary_body,
-        "event": "COMMENT",
-        "comments": [
+    """Post an automated review with inline diff comments onto a Pull Request."""
+    url = f"https://api.github.com/repos/{owner}/{repo}/pulls/{pr_number}/reviews"
+    valid_comments = []
+
+    for c in review.comments:
+        file_lines = added_lines_map.get(c.path, set())
+        if not file_lines:
+            continue
+        target_line = c.line if c.line in file_lines else min(file_lines, key=lambda x: abs(x - c.line))
+        valid_comments.append(
             {
-                "path": c["path"],
-                "line": c["line"],
+                "path": c.path,
+                "line": target_line,
                 "side": "RIGHT",
-                "body": c["body"],
+                "body": c.body,
             }
-            for c in inline_comments
-        ],
+        )
+
+    payload = {
+        "commit_id": commit_sha,
+        "body": f"### SentinelPR Automated Review\n\n{review.summary}",
+        "event": "COMMENT",
+        "comments": valid_comments,
     }
+
     async with httpx.AsyncClient(timeout=20.0) as client:
-        response = await client.post(url, headers=headers, json=payload)
-        response.raise_for_status()
+        resp = await client.post(url, headers=_github_headers(), json=payload)
+        if resp.status_code not in (200, 201):
+            print(f"[GITHUB ERROR] Post PR review {resp.status_code}: {resp.text}", flush=True)
+
+
+async def post_commit_comment(owner: str, repo: str, commit_sha: str, review) -> None:
+    """Post SentinelPR's summary and line findings directly onto a pushed commit."""
+    url = f"https://api.github.com/repos/{owner}/{repo}/commits/{commit_sha}/comments"
+    lines = [f"### SentinelPR Automated Commit Review\n\n{review.summary}\n"]
+    for c in review.comments:
+        lines.append(f"- **`{c.path}` (Line {c.line}):** {c.body}")
+
+    async with httpx.AsyncClient(timeout=20.0) as client:
+        resp = await client.post(url, headers=_github_headers(), json={"body": "\n".join(lines)})
+        if resp.status_code not in (200, 201):
+            print(f"[GITHUB ERROR] Commit comment {resp.status_code}: {resp.text}", flush=True)
