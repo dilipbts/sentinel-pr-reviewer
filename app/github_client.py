@@ -11,6 +11,13 @@ def _github_headers(accept: str = "application/vnd.github+json") -> dict[str, st
     }
 
 
+def _resolve_repo_path(owner_or_full: str, repo_or_next: str | None = None) -> tuple[str, str | None]:
+    """Support both 'owner/repo' as a single string and separate (owner, repo) arguments."""
+    if "/" in owner_or_full:
+        return owner_or_full, repo_or_next
+    return f"{owner_or_full}/{repo_or_next}", None
+
+
 def parse_diff_added_lines(raw_diff: str) -> dict[str, set[int]]:
     """Map each modified file path to the exact set of right-side line numbers added in the diff."""
     added_lines: dict[str, set[int]] = {}
@@ -37,9 +44,14 @@ def parse_diff_added_lines(raw_diff: str) -> dict[str, set[int]]:
     return added_lines
 
 
-async def fetch_repo_tree(owner: str, repo: str, ref: str) -> list[dict]:
-    """Fetch recursive git tree entries for a repository at a given ref/SHA."""
-    tree_url = f"https://api.github.com/repos/{owner}/{repo}/git/trees/{ref}?recursive=1"
+async def fetch_repo_tree(owner_or_full: str, repo_or_ref: str, ref: str | None = None) -> list[dict]:
+    """Fetch recursive git tree entries accepting either (repo_full_name, ref) or (owner, repo, ref)."""
+    if ref is None:
+        repo_full_name, target_ref = owner_or_full, repo_or_ref
+    else:
+        repo_full_name, target_ref = f"{owner_or_full}/{repo_or_ref}", ref
+
+    tree_url = f"https://api.github.com/repos/{repo_full_name}/git/trees/{target_ref}?recursive=1"
     async with httpx.AsyncClient(timeout=25.0) as client:
         resp = await client.get(tree_url, headers=_github_headers())
         if resp.status_code != 200:
@@ -48,13 +60,23 @@ async def fetch_repo_tree(owner: str, repo: str, ref: str) -> list[dict]:
         return resp.json().get("tree", [])
 
 
-async def fetch_file_content(owner: str, repo: str, path: str, ref: str) -> str:
-    """Fetch raw file content from GitHub at a given ref/SHA."""
-    raw_url = f"https://api.github.com/repos/{owner}/{repo}/contents/{path}?ref={ref}"
+async def fetch_file_content(
+    owner_or_full: str,
+    repo_or_path: str,
+    path_or_ref: str,
+    ref: str | None = None,
+) -> str:
+    """Fetch raw file content accepting either (repo_full_name, path, ref) or (owner, repo, path, ref)."""
+    if ref is None:
+        repo_full_name, file_path, target_ref = owner_or_full, repo_or_path, path_or_ref
+    else:
+        repo_full_name, file_path, target_ref = f"{owner_or_full}/{repo_or_path}", path_or_ref, ref
+
+    raw_url = f"https://api.github.com/repos/{repo_full_name}/contents/{file_path}?ref={target_ref}"
     async with httpx.AsyncClient(timeout=20.0) as client:
         resp = await client.get(raw_url, headers=_github_headers("application/vnd.github.raw+json"))
         if resp.status_code != 200:
-            print(f"[GITHUB ERROR] File content ({path}) {resp.status_code}: {resp.text}", flush=True)
+            print(f"[GITHUB ERROR] File content ({file_path}) {resp.status_code}: {resp.text}", flush=True)
             return ""
         return resp.text
 
@@ -113,7 +135,7 @@ async def fetch_commit_diff_and_files(owner: str, repo: str, commit_sha: str) ->
 
 
 async def fetch_repo_python_files(owner: str, repo: str, ref: str, max_files: int = 30) -> dict[str, str]:
-    """Fetch repository Python source files at a commit SHA for cross-file AST blast-radius analysis."""
+    """Fetch repository Python source files at a commit SHA."""
     tree = await fetch_repo_tree(owner, repo, ref)
     py_contents: dict[str, str] = {}
 
